@@ -1,0 +1,110 @@
+import SwiftUI
+import AppKit
+import GitSpeedCore
+
+@main
+struct GitSpeedApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var model = AppModel.shared
+
+    var body: some Scene {
+        Window("GitSpeed", id: "main") {
+            ContentView(model: model)
+        }
+        .defaultSize(width: 1080, height: 740)
+        .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private var statusItem: NSStatusItem?
+    private var proxyMenuItem: NSMenuItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupStatusItem()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            AppModel.shared.shutdownSync()
+        }
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: "GitSpeed")
+            button.image?.isTemplate = true
+            button.toolTip = "GitSpeed"
+        }
+        let menu = NSMenu()
+        menu.delegate = self
+
+        let show = NSMenuItem(title: "显示 GitSpeed", action: #selector(showMainWindow), keyEquivalent: "")
+        show.target = self
+        menu.addItem(show)
+
+        menu.addItem(.separator())
+
+        let proxy = NSMenuItem(title: "开启系统代理", action: #selector(toggleSystemProxy), keyEquivalent: "")
+        proxy.target = self
+        menu.addItem(proxy)
+        proxyMenuItem = proxy
+
+        menu.addItem(.separator())
+
+        let quit = NSMenuItem(title: "退出 GitSpeed", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        item.menu = menu
+        statusItem = item
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            let model = AppModel.shared
+            let on = model.systemProxyStatus?.enabledByUs ?? false
+            proxyMenuItem?.title = on ? "关闭系统代理" : "开启系统代理"
+            proxyMenuItem?.state = on ? .on : .off
+        }
+    }
+
+    @objc private func showMainWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            for window in NSApp.windows {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    @objc private func toggleSystemProxy() {
+        Task { @MainActor in
+            let model = AppModel.shared
+            model.setSystemProxy(!(model.systemProxyStatus?.enabledByUs ?? false))
+        }
+    }
+
+    @objc private func quitApp() {
+        NSApp.terminate(nil)
+    }
+}

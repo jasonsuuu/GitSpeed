@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Swift Package Manager
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+
+# Build output
+dist/
+*.app
+
+# IDE / agent tooling
+.trae/
+.vscode/
+.idea/
+.workbuddy/
+.github-push.json
+
+# Logs / temp / secrets
+*.log
+*.tmp
+.env
+*.key
+config.local.json
+
+# Python (helper scripts, if any)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
