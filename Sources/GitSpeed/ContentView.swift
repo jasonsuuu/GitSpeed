@@ -30,14 +30,7 @@ struct ContentView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LinearGradient(colors: [Theme.accent, Theme.purple], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 36, height: 36)
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                }
+                BrandIcon(size: 38)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("GitSpeed")
                         .font(.system(size: 16, weight: .bold))
@@ -89,7 +82,31 @@ struct ContentView: View {
             .background(Color.white.opacity(0.75))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Theme.border, lineWidth: 1))
-            .padding(12)
+            .padding(.horizontal, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            Button {
+                model.restoreAll()
+            } label: {
+                HStack(spacing: 6) {
+                    if model.restoreAllBusy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    Text("一键还原")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Theme.red)
+            .controlSize(.regular)
+            .disabled(model.restoreAllBusy)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 12)
         }
         .frame(width: 212)
         .background(Theme.sidebarBg)

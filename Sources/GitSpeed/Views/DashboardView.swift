@@ -27,14 +27,9 @@ struct DashboardView: View {
     private var statusCard: some View {
         Card {
             HStack(spacing: 16) {
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(colors: [Theme.accent, Theme.purple], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 52, height: 52)
-                    Image(systemName: model.engineRunning ? "bolt.fill" : "bolt.slash.fill")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                }
+                BrandIcon(size: 56)
+                    .saturation(model.engineRunning ? 1 : 0)
+                    .opacity(model.engineRunning ? 1 : 0.55)
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(model.engineRunning ? "代理服务运行中" : "代理服务未运行")
@@ -79,13 +74,29 @@ struct DashboardView: View {
                             Button("还原根证书") { model.restoreCertificate() }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .disabled(model.certBusy)
+                                .disabled(model.certBusy || model.restoreAllBusy)
                         } else {
                             Button("安装并信任根证书") { model.installCertificate() }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
-                                .disabled(model.certBusy)
+                                .disabled(model.certBusy || model.restoreAllBusy)
                         }
+                        Button {
+                            model.restoreAll()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if model.restoreAllBusy {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.counterclockwise")
+                                }
+                                Text("一键还原")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.red)
+                        .controlSize(.small)
+                        .disabled(model.restoreAllBusy || model.certBusy || model.systemProxyBusy)
                     }
                 }
             }

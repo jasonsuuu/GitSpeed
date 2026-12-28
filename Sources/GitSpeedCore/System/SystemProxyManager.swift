@@ -247,6 +247,54 @@ public final class SystemProxyManager {
         }
     }
 
+    /// 一键还原系统代理：先按备份恢复原始配置，再扫描所有网络服务强制关闭指向本应用的代理，并清空状态。
+    public func cleanAll(ports: Set<Int>) {
+        lock.lock()
+        let backup = state.systemProxyBackup
+        lock.unlock()
+
+        var allPorts = ports
+        if let backup {
+            if backup.securePort > 0 { allPorts.insert(backup.securePort) }
+            if backup.webPort > 0 { allPorts.insert(backup.webPort) }
+        }
+
+        // 1. 尝试按备份恢复原始代理设置
+        do {
+            try restore()
+        } catch {
+            AppLog.shared.warn("system-proxy", "按备份还原失败，继续强制清理：\(error.localizedDescription)")
+        }
+
+        // 2. 扫描所有网络服务，强制关闭任何指向本应用端口的代理
+        var commands: [String] = []
+        for service in listServices() {
+            let secure = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getsecurewebproxy", service]).stdout)
+            let web = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getwebproxy", service]).stdout)
+            if secure.enabled && Self.isLocalhost(secure.server) && allPorts.contains(secure.port) {
+                commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
+            }
+            if web.enabled && Self.isLocalhost(web.server) && allPorts.contains(web.port) {
+                commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
+            }
+        }
+        if !commands.isEmpty {
+            do {
+                try runCommands(commands)
+                AppLog.shared.info("system-proxy", "一键还原：已强制关闭残留的本机代理（\(commands.count) 项）")
+            } catch {
+                AppLog.shared.warn("system-proxy", "一键还原：强制关闭本机代理失败：\(error.localizedDescription)")
+            }
+        }
+
+        // 3. 无论前面是否成功，清空本应用的状态记录
+        lock.lock()
+        state.systemProxyBackup = nil
+        state.systemProxyEnabledByUs = false
+        StateStore.save(state)
+        lock.unlock()
+    }
+
     private func restoreCommands(for service: String, backup: SystemProxyBackup) -> [String] {
         var commands: [String] = []
         if backup.secureEnabled, !backup.secureServer.isEmpty {

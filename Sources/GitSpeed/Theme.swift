@@ -1,4 +1,18 @@
 import SwiftUI
+import AppKit
+
+/// 应用品牌图标（使用 AppIcon.icns，在侧边栏、首页等位置统一展示）
+struct BrandIcon: View {
+    var size: CGFloat
+
+    var body: some View {
+        Image(nsImage: NSApp.applicationIconImage)
+            .resizable()
+            .interpolation(.high)
+            .aspectRatio(contentMode: .fit)
+            .frame(width: size, height: size)
+    }
+}
 
 enum Theme {
     static let accent = Color(red: 0.0, green: 0.48, blue: 1.0)

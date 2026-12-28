@@ -67,8 +67,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: "GitSpeed")
-            button.image?.isTemplate = true
+            button.image = makeStatusBarIcon()
             button.toolTip = "GitSpeed"
         }
         let menu = NSMenu()
@@ -93,6 +92,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         item.menu = menu
         statusItem = item
+    }
+
+    private func makeStatusBarIcon() -> NSImage? {
+        guard let appIcon = NSApp.applicationIconImage else { return nil }
+        let iconSize = NSSize(width: 18, height: 18)
+        let image = NSImage(size: iconSize)
+        image.lockFocus()
+        appIcon.draw(in: NSRect(origin: .zero, size: iconSize), from: .zero, operation: .sourceOver, fraction: 1.0)
+        image.unlockFocus()
+        image.isTemplate = false
+        return image
     }
 
     func menuWillOpen(_ menu: NSMenu) {

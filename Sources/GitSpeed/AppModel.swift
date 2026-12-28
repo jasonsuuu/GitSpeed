@@ -50,6 +50,7 @@ final class AppModel: ObservableObject {
     @Published var systemProxyStatus: SystemProxyStatus?
     @Published var systemProxyBusy = false
     @Published var certBusy = false
+    @Published var restoreAllBusy = false
     @Published var logs: [LogEntry] = []
     @Published var counters = ProxyCounters()
     @Published var dnsTestHost = "github.com"
@@ -323,6 +324,38 @@ final class AppModel: ObservableObject {
                 }
             }
             refreshStatuses()
+        }
+    }
+
+    // MARK: - One-click restore
+
+    /// 一键还原：停止代理服务、还原并强制清理系统代理、清空 DNS 缓存、还原根证书信任。
+    func restoreAll() {
+        guard !restoreAllBusy else { return }
+        restoreAllBusy = true
+        let cfg = config
+        Task {
+            let summary = await Task.detached(priority: .userInitiated) { () -> String in
+                ProxyEngine.shared.stop()
+                SystemProxyManager.shared.cleanAll(ports: [cfg.httpsPort, cfg.httpPort])
+                DNSOptimizer.shared.invalidate()
+
+                var certMessage = "未安装"
+                do {
+                    try CertificateManager.shared.restoreTrust()
+                    certMessage = "已还原"
+                } catch {
+                    certMessage = "还原失败：\(error.localizedDescription)"
+                }
+                ProxyEngine.shared.refreshCertReady()
+                _ = ProcessRunner.run("/usr/bin/dscacheutil", arguments: ["-flushcache"])
+                return "系统代理已清理，代理服务已停止，DNS 缓存已清空，根证书\(certMessage)"
+            }.value
+            restoreAllBusy = false
+            engineRunning = ProxyEngine.shared.isRunning
+            refreshStatuses()
+            AppLog.shared.info("restore", "一键还原完成：\(summary)")
+            showAlert("一键还原完成", "\(summary)\n\n如需继续使用，请在首页重新开启系统代理。")
         }
     }
 
