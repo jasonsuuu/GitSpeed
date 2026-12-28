@@ -142,5 +142,16 @@ GitSpeed 仅用于加速访问公开的开发资源，不改写任何受版权�
 
 ## 致谢
 
-- 规则思路与默认配置参考 [docmirror/dev-sidecar](https://github.com/docmirror/dev-sidecar)
+- 规则思路与默认配置参考 [docmirror/dev-sidecar](https://github.com/docmirror/dev-sidecar)（MPL-2.0）
 - 代理实现基于 [apple/swift-nio](https://github.com/apple/swift-nio) 与 [apple/swift-nio-ssl](https://github.com/apple/swift-nio-ssl)
+
+## 许可证
+
+本项目以 [GNU Affero General Public License v3.0](LICENSE)（SPDX：`AGPL-3.0-only`）开源。
+
+- 可以自由使用、修改和分发本项目；
+- 分发本项目或其衍生作品时，必须以同一协议开放全部源代码并保留版权声明；
+- 若将修改后的版本部署为网络服务供他人使用，也必须向这些用户提供对应的完整源代码；
+- 本软件按「原样」提供，不附带任何明示或暗示的担保。
+
+Copyright (C) 2026 jasonsuuu
