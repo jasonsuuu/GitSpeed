@@ -82,6 +82,26 @@ public final class DNSOptimizer {
         lock.unlock()
     }
 
+    /// 某个候选 IP 实际连接成功后，将其提升为缓存中的首选 IP，避免后续请求继续使用失败的 IP。
+    public func promote(host: String, ip: String) {
+        let key = host.lowercased()
+        guard !Self.isIPAddress(key) else { return }
+        lock.lock()
+        if let res = lastResults[key] {
+            let updated = DNSResolution(
+                host: res.host,
+                source: res.source,
+                candidates: res.candidates,
+                chosen: ip,
+                error: nil,
+                timestamp: res.timestamp
+            )
+            lastResults[key] = updated
+            cache[key] = CacheEntry(resolution: updated, expiresAt: Date().addingTimeInterval(120))
+        }
+        lock.unlock()
+    }
+
     /// 供代理转发使用：返回最快 IP。
     public func resolve(
         host: String,
@@ -162,10 +182,20 @@ public final class DNSOptimizer {
             sourceLabel = provider.server
             group.enter()
             queryDoH(host: host, provider: provider) { ips in
-                candidatesLock.lock()
-                candidates.append(contentsOf: ips.map { DNSCandidate(ip: $0, latencyMs: nil, source: provider.server) })
-                candidatesLock.unlock()
-                group.leave()
+                if ips.isEmpty {
+                    // DoH 失败或返回空结果时回退系统 DNS，避免域名直接解析失败
+                    Self.systemResolveIPv4(host: host) { sysIPs in
+                        candidatesLock.lock()
+                        candidates.append(contentsOf: sysIPs.map { DNSCandidate(ip: $0, latencyMs: nil, source: "系统DNS") })
+                        candidatesLock.unlock()
+                        group.leave()
+                    }
+                } else {
+                    candidatesLock.lock()
+                    candidates.append(contentsOf: ips.map { DNSCandidate(ip: $0, latencyMs: nil, source: provider.server) })
+                    candidatesLock.unlock()
+                    group.leave()
+                }
             }
         }
 

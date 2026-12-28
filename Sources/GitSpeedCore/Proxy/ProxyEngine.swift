@@ -168,27 +168,43 @@ public final class ProxyEngine {
         return ruleEngine.hasRules(for: host)
     }
 
-    public func resolveTarget(host: String, port: Int, on eventLoop: EventLoop) -> EventLoopFuture<String> {
+    /// 返回按优先级排序的候选 IP 列表（延迟最低的存活 IP 在最前），供连接失败时依次重试。
+    public func candidateIPs(for host: String, port: Int, on eventLoop: EventLoop) -> EventLoopFuture<[String]> {
         stateLock.lock()
         let runtime = self.runtime
         stateLock.unlock()
 
         guard let runtime, runtime.enableDnsOptimization else {
-            return eventLoop.makeSucceededFuture(host)
+            return eventLoop.makeSucceededFuture([host])
         }
 
-        let promise = eventLoop.makePromise(of: String.self)
+        let promise = eventLoop.makePromise(of: [String].self)
         DNSOptimizer.shared.resolve(
             host: host,
             port: port,
             config: runtime.dns,
             speedTestEnabled: runtime.enableSpeedTest
         ) { resolution in
-            if let chosen = resolution.chosen {
-                promise.succeed(chosen)
-            } else {
-                promise.succeed(host)
+            let sorted = resolution.candidates.sorted { a, b in
+                switch (a.latencyMs, b.latencyMs) {
+                case let (x?, y?): return x < y
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return false
+                }
             }
+            // 只重试测速阶段确认存活的 IP；若没有测速结果（例如关闭测速），则按原始候选顺序尝试
+            let alive = sorted.filter { $0.latencyMs != nil }
+            let pool = alive.isEmpty ? sorted : alive
+            var ips: [String] = []
+            for candidate in pool where !ips.contains(candidate.ip) {
+                ips.append(candidate.ip)
+            }
+            if ips.isEmpty {
+                // DNS 没有解析到可用 IP 时，回退为让 NIO 直接按域名连接
+                ips = [host]
+            }
+            promise.succeed(ips)
         }
         return promise.futureResult
     }

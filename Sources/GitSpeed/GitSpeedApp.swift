@@ -22,11 +22,29 @@ struct GitSpeedApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var proxyMenuItem: NSMenuItem?
+    private var signalSources: [DispatchSourceSignal] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        setupSignalHandlers()
         setupStatusItem()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 处理 SIGTERM/SIGINT/SIGHUP（例如 pkill、终端 Ctrl-C），退出前同步还原系统代理与代理端口。
+    private func setupSignalHandlers() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler {
+                MainActor.assumeIsolated {
+                    AppModel.shared.shutdownSync()
+                }
+                exit(0)
+            }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

@@ -109,7 +109,12 @@ public final class ProxyLogger {
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - info.startTime.uptimeNanoseconds) / 1_000_000
         let status = info.status.map { "\($0)" } ?? "-"
         let labels = info.labels.isEmpty ? "" : " [\(info.labels.joined(separator: ", "))]"
-        let up = info.upstreamIP.isEmpty ? info.upstreamHost : "\(info.upstreamHost)@\(info.upstreamIP)"
+        let up: String
+        if info.upstreamIP.isEmpty || info.upstreamIP == info.upstreamHost {
+            up = info.upstreamHost
+        } else {
+            up = "\(info.upstreamHost)@\(info.upstreamIP)"
+        }
         AppLog.shared.info(
             "proxy",
             "\(info.method) \(info.host)\(info.path) → \(status) · \(up) · \(String(format: "%.0f", elapsed))ms · \(info.responseBytes)B\(labels)"

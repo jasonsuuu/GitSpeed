@@ -21,6 +21,24 @@ final class FrontProxyHandler: ChannelInboundHandler {
     private var mode: Mode = .readingHead
     private var upstreamChannel: Channel?
 
+    private struct TunnelAttempt {
+        var host: String
+        var port: Int
+        var candidates: [String]
+        var index: Int
+    }
+    private var tunnelAttempt: TunnelAttempt?
+
+    private struct PlainAttempt {
+        var host: String
+        var port: Int
+        var newHead: String
+        var info: ProxyRequestInfo
+        var candidates: [String]
+        var index: Int
+    }
+    private var plainAttempt: PlainAttempt?
+
     init(engine: ProxyEngine) {
         self.engine = engine
         self.buffer = ByteBufferAllocator().buffer(capacity: 4096)
@@ -78,6 +96,7 @@ final class FrontProxyHandler: ChannelInboundHandler {
         let (host, port) = HTTPUtils.splitHostPort(target, defaultPort: 443)
         let hostname = CertificateManager.normalizeHost(host)
         let start = DispatchTime.now()
+        mode = .connecting
 
         if engine.shouldMITM(host: hostname) {
             engine.fakeServerPort(for: hostname, targetPort: port, on: context.eventLoop).whenComplete { [weak self] result in
@@ -98,7 +117,7 @@ final class FrontProxyHandler: ChannelInboundHandler {
                         countBytes: false
                     )
                 case .failure(let error):
-                    AppLog.shared.warn("proxy", "MITM 证书生成失败，回退直连 \(hostname)：\(error.localizedDescription)")
+                    AppLog.shared.warn("proxy", "MITM 证书生成失败，回退直连 \(hostname)：\(errorDetail(error))")
                     self.connectDirectTunnel(context: context, host: hostname, port: port, start: start)
                 }
             }
@@ -108,23 +127,31 @@ final class FrontProxyHandler: ChannelInboundHandler {
     }
 
     private func connectDirectTunnel(context: ChannelHandlerContext, host: String, port: Int, start: DispatchTime) {
-        engine.resolveTarget(host: host, port: port, on: context.eventLoop).whenComplete { [weak self] result in
+        engine.candidateIPs(for: host, port: port, on: context.eventLoop).whenComplete { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
                 self.mode = .closed
                 ProxyStats.shared.increment(\.totalRequests)
                 ProxyStats.shared.increment(\.failed)
-                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(error.localizedDescription)"))
-            case .success(let ip):
-                AppLog.shared.debug("proxy", "CONNECT \(host):\(port) → 直连 \(ip)")
+                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(errorDetail(error))"))
+            case .success(let ips):
+                guard let firstIP = ips.first else {
+                    self.mode = .closed
+                    ProxyStats.shared.increment(\.totalRequests)
+                    ProxyStats.shared.increment(\.failed)
+                    self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(host)"))
+                    return
+                }
+                self.tunnelAttempt = TunnelAttempt(host: host, port: port, candidates: ips, index: 0)
+                AppLog.shared.debug("proxy", "CONNECT \(host):\(port) → 直连 \(firstIP)")
                 self.connectTunnel(
                     context: context,
-                    host: ip,
+                    host: firstIP,
                     port: port,
                     info: ProxyRequestInfo(
-                        method: "CONNECT", host: host, path: "", labels: [],
-                        upstreamHost: host, upstreamIP: ip, startTime: start,
+                        method: "CONNECT", host: host, path: ":\(port)", labels: [],
+                        upstreamHost: host, upstreamIP: firstIP, startTime: start,
                         responseBytes: 0, status: 200
                     ),
                     countAsTunnel: true,
@@ -151,18 +178,56 @@ final class FrontProxyHandler: ChannelInboundHandler {
 
         bootstrap.connect(host: host, port: port).whenComplete { [weak self] result in
             guard let self else { return }
+            if self.mode == .closed {
+                if case .success(let channel) = result {
+                    channel.close(promise: nil)
+                }
+                return
+            }
             switch result {
             case .failure(let error):
-                self.mode = .closed
-                ProxyStats.shared.increment(\.totalRequests)
-                ProxyStats.shared.increment(\.failed)
-                AppLog.shared.warn("proxy", "隧道连接失败 \(info.host)(\(host)):\(port) - \(error.localizedDescription)")
-                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "连接上游失败：\(info.host):\(port)"))
+                let detail = errorDetail(error)
+                if countAsTunnel, var attempt = self.tunnelAttempt {
+                    AppLog.shared.warn("proxy", "隧道连接失败 \(attempt.host)(\(host)):\(attempt.port) - \(detail)")
+                    DNSOptimizer.shared.invalidate(host: attempt.host)
+                    if attempt.index + 1 < attempt.candidates.count {
+                        attempt.index += 1
+                        self.tunnelAttempt = attempt
+                        let nextIP = attempt.candidates[attempt.index]
+                        AppLog.shared.info("proxy", "切换候选 IP 重试 \(attempt.host): \(nextIP)")
+                        var nextInfo = info
+                        nextInfo.upstreamIP = nextIP
+                        self.connectTunnel(
+                            context: context,
+                            host: nextIP,
+                            port: attempt.port,
+                            info: nextInfo,
+                            countAsTunnel: true,
+                            countBytes: countBytes
+                        )
+                    } else {
+                        self.tunnelAttempt = nil
+                        self.mode = .closed
+                        ProxyStats.shared.increment(\.totalRequests)
+                        ProxyStats.shared.increment(\.failed)
+                        self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "连接上游失败：\(attempt.host):\(attempt.port)"))
+                    }
+                } else {
+                    self.mode = .closed
+                    ProxyStats.shared.increment(\.totalRequests)
+                    ProxyStats.shared.increment(\.failed)
+                    AppLog.shared.warn("proxy", "连接本地 MITM 服务失败 \(host):\(port) - \(detail)")
+                    self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "本地 MITM 服务连接失败"))
+                }
             case .success(let channel):
                 self.upstreamChannel = channel
                 self.mode = .tunneling
                 ProxyStats.shared.increment(\.totalRequests)
                 if countAsTunnel {
+                    self.tunnelAttempt = nil
+                    if DNSOptimizer.isIPAddress(host) {
+                        DNSOptimizer.shared.promote(host: info.host, ip: host)
+                    }
                     ProxyStats.shared.increment(\.tunneled)
                     ProxyLogger.logRequest(info)
                 }
@@ -289,39 +354,50 @@ final class FrontProxyHandler: ChannelInboundHandler {
         let newHead = lines.joined(separator: "\r\n") + "\r\n\r\n"
 
         mode = .connecting
-        engine.resolveTarget(host: upstreamHost, port: upstreamPort, on: context.eventLoop).whenComplete { [weak self] result in
+        engine.candidateIPs(for: upstreamHost, port: upstreamPort, on: context.eventLoop).whenComplete { [weak self] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
                 self.mode = .closed
                 ProxyStats.shared.increment(\.totalRequests)
                 ProxyStats.shared.increment(\.failed)
-                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(error.localizedDescription)"))
-            case .success(let ip):
-                self.connectPlainUpstream(
-                    context: context,
-                    ip: ip,
+                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(errorDetail(error))"))
+            case .success(let ips):
+                guard let firstIP = ips.first else {
+                    self.mode = .closed
+                    ProxyStats.shared.increment(\.totalRequests)
+                    ProxyStats.shared.increment(\.failed)
+                    self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "DNS 解析失败：\(upstreamHost)"))
+                    return
+                }
+                self.plainAttempt = PlainAttempt(
                     host: upstreamHost,
                     port: upstreamPort,
                     newHead: newHead,
                     info: ProxyRequestInfo(
                         method: method, host: hostname, path: path, labels: resolved?.labels ?? [],
-                        upstreamHost: upstreamHost, upstreamIP: ip, startTime: start,
+                        upstreamHost: upstreamHost, upstreamIP: firstIP, startTime: start,
                         responseBytes: 0, status: nil
-                    )
+                    ),
+                    candidates: ips,
+                    index: 0
                 )
+                self.connectPlainUpstream(context: context, ip: firstIP)
             }
         }
     }
 
-    private func connectPlainUpstream(
-        context: ChannelHandlerContext,
-        ip: String,
-        host: String,
-        port: Int,
-        newHead: String,
-        info: ProxyRequestInfo
-    ) {
+    private func connectPlainUpstream(context: ChannelHandlerContext, ip: String) {
+        guard let attempt = plainAttempt else {
+            mode = .closed
+            sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "上游连接状态异常"))
+            return
+        }
+        let host = attempt.host
+        let port = attempt.port
+        let newHead = attempt.newHead
+        let info = attempt.info
+
         let clientChannel = context.channel
         let bootstrap = ClientBootstrap(group: context.eventLoop)
             .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -331,16 +407,35 @@ final class FrontProxyHandler: ChannelInboundHandler {
 
         bootstrap.connect(host: ip, port: port).whenComplete { [weak self] result in
             guard let self else { return }
+            if self.mode == .closed {
+                if case .success(let channel) = result {
+                    channel.close(promise: nil)
+                }
+                return
+            }
             switch result {
             case .failure(let error):
-                self.mode = .closed
-                ProxyStats.shared.increment(\.totalRequests)
-                ProxyStats.shared.increment(\.failed)
-                AppLog.shared.warn("proxy", "HTTP 上游连接失败 \(host)(\(ip)):\(port) - \(error.localizedDescription)")
-                self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "连接上游失败：\(host):\(port)"))
+                AppLog.shared.warn("proxy", "HTTP 上游连接失败 \(host)(\(ip)):\(port) - \(errorDetail(error))")
+                DNSOptimizer.shared.invalidate(host: host)
+                if var current = self.plainAttempt, current.index + 1 < current.candidates.count {
+                    current.index += 1
+                    let nextIP = current.candidates[current.index]
+                    current.info.upstreamIP = nextIP
+                    self.plainAttempt = current
+                    AppLog.shared.info("proxy", "切换候选 IP 重试 \(host): \(nextIP)")
+                    self.connectPlainUpstream(context: context, ip: nextIP)
+                } else {
+                    self.plainAttempt = nil
+                    self.mode = .closed
+                    ProxyStats.shared.increment(\.totalRequests)
+                    ProxyStats.shared.increment(\.failed)
+                    self.sendRawAndClose(context: context, HTTPResponseFactory.rawError(status: 502, message: "连接上游失败：\(host):\(port)"))
+                }
             case .success(let channel):
                 self.upstreamChannel = channel
                 self.mode = .tunneling
+                self.plainAttempt = nil
+                DNSOptimizer.shared.promote(host: host, ip: ip)
                 ProxyStats.shared.increment(\.totalRequests)
                 if info.labels.isEmpty {
                     ProxyStats.shared.increment(\.tunneled)
@@ -406,13 +501,19 @@ final class FrontProxyHandler: ChannelInboundHandler {
 
     func channelInactive(context: ChannelHandlerContext) {
         mode = .closed
+        tunnelAttempt = nil
+        plainAttempt = nil
         upstreamChannel?.close(promise: nil)
         upstreamChannel = nil
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        AppLog.shared.debug("proxy", "客户端连接错误：\(error.localizedDescription)")
+        if mode != .closed, !isBenignDisconnect(error) {
+            AppLog.shared.debug("proxy", "客户端连接错误：\(errorDetail(error))")
+        }
         mode = .closed
+        tunnelAttempt = nil
+        plainAttempt = nil
         upstreamChannel?.close(promise: nil)
         context.close(promise: nil)
     }

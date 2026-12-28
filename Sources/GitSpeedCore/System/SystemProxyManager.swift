@@ -112,18 +112,26 @@ public final class SystemProxyManager {
         guard let service = activeService() else { throw SystemProxyError.noNetworkService }
 
         lock.lock()
-        let alreadyEnabled = state.systemProxyEnabledByUs && state.systemProxyBackup != nil
-        var backup = state.systemProxyBackup
+        // 只有备份对应的服务与当前活动服务一致时才复用，避免沿用旧服务（例如 Thunderbolt Bridge）的过期备份
+        let alreadyEnabled = state.systemProxyEnabledByUs && state.systemProxyBackup?.service == service
+        var backup = alreadyEnabled ? state.systemProxyBackup : nil
         lock.unlock()
 
-        if !alreadyEnabled || backup == nil {
+        if backup == nil {
             let secure = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getsecurewebproxy", service]).stdout)
             let web = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getwebproxy", service]).stdout)
             let bypass = parseBypass(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getproxybypassdomains", service]).stdout)
+            // 如果当前代理已经指向本机，说明是之前遗留的本应用设置，不能把它当成原始配置备份
+            let secureIsOurs = secure.enabled && Self.isLocalhost(secure.server)
+            let webIsOurs = web.enabled && Self.isLocalhost(web.server)
             backup = SystemProxyBackup(
                 service: service,
-                webEnabled: web.enabled, webServer: web.server, webPort: web.port,
-                secureEnabled: secure.enabled, secureServer: secure.server, securePort: secure.port,
+                webEnabled: webIsOurs ? false : web.enabled,
+                webServer: webIsOurs ? "" : web.server,
+                webPort: webIsOurs ? 0 : web.port,
+                secureEnabled: secureIsOurs ? false : secure.enabled,
+                secureServer: secureIsOurs ? "" : secure.server,
+                securePort: secureIsOurs ? 0 : secure.port,
                 bypassDomains: bypass
             )
         }
@@ -164,36 +172,35 @@ public final class SystemProxyManager {
 
         var commands: [String] = []
         if enabledByUs, let backup, backup.service == service {
-            if backup.secureEnabled, !backup.secureServer.isEmpty {
-                commands.append("/usr/sbin/networksetup -setsecurewebproxy \(ProcessRunner.shellQuote(service)) \(ProcessRunner.shellQuote(backup.secureServer)) \(backup.securePort)")
-            } else {
-                commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
+            commands.append(contentsOf: restoreCommands(for: service, backup: backup))
+        } else if enabledByUs {
+            // 历史状态中备份的服务与当前活动服务不一致：恢复旧服务上的备份，同时关闭当前服务上的本机代理
+            if let backup, backup.service != service {
+                let services = listServices()
+                if services.contains(backup.service) {
+                    commands.append(contentsOf: restoreCommands(for: backup.service, backup: backup))
+                }
             }
-            if backup.webEnabled, !backup.webServer.isEmpty {
-                commands.append("/usr/sbin/networksetup -setwebproxy \(ProcessRunner.shellQuote(service)) \(ProcessRunner.shellQuote(backup.webServer)) \(backup.webPort)")
-            } else {
-                commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
-            }
-            if backup.bypassDomains.isEmpty {
-                commands.append("/usr/sbin/networksetup -setproxybypassdomains \(ProcessRunner.shellQuote(service)) Empty")
-            } else {
-                let args = backup.bypassDomains.map { ProcessRunner.shellQuote($0) }.joined(separator: " ")
-                commands.append("/usr/sbin/networksetup -setproxybypassdomains \(ProcessRunner.shellQuote(service)) \(args)")
-            }
-        } else {
-            // 没有备份时（例如网络服务发生变化），仅当状态记录为本应用开启过时才关闭本机代理
-            guard enabledByUs else { return }
             let secure = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getsecurewebproxy", service]).stdout)
             let web = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getwebproxy", service]).stdout)
-            let isOurs: (ProxyParseResult) -> Bool = { result in
-                result.enabled && (result.server == "127.0.0.1" || result.server == "localhost")
+            if secure.enabled && Self.isLocalhost(secure.server) {
+                commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
             }
-            guard isOurs(secure) || isOurs(web) else { return }
+            if web.enabled && Self.isLocalhost(web.server) {
+                commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
+            }
+        } else {
+            // 没有开启记录时，仅当当前代理确实指向本机才清理
+            let secure = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getsecurewebproxy", service]).stdout)
+            let web = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getwebproxy", service]).stdout)
+            guard (secure.enabled && Self.isLocalhost(secure.server)) || (web.enabled && Self.isLocalhost(web.server)) else { return }
             commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
             commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
         }
 
-        try runCommands(commands)
+        if !commands.isEmpty {
+            try runCommands(commands)
+        }
 
         lock.lock()
         state.systemProxyBackup = nil
@@ -214,7 +221,64 @@ public final class SystemProxyManager {
             try restore()
         } catch {
             AppLog.shared.warn("system-proxy", "启动时还原系统代理失败：\(error.localizedDescription)")
+            emergencyDisableLocalProxies()
         }
+    }
+
+    /// 兜底清理：遍历所有网络服务，关闭指向本应用端口的系统代理，避免网络因代理进程退出而中断。
+    public func emergencyDisableLocalProxies(ports: Set<Int> = [32181, 32180]) {
+        var commands: [String] = []
+        for service in listServices() {
+            let secure = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getsecurewebproxy", service]).stdout)
+            let web = parseProxy(ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-getwebproxy", service]).stdout)
+            if secure.enabled && Self.isLocalhost(secure.server) && ports.contains(secure.port) {
+                commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
+            }
+            if web.enabled && Self.isLocalhost(web.server) && ports.contains(web.port) {
+                commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
+            }
+        }
+        guard !commands.isEmpty else { return }
+        do {
+            try runCommands(commands)
+            AppLog.shared.info("system-proxy", "已兜底关闭残留的本机代理")
+        } catch {
+            AppLog.shared.warn("system-proxy", "兜底关闭本机代理失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func restoreCommands(for service: String, backup: SystemProxyBackup) -> [String] {
+        var commands: [String] = []
+        if backup.secureEnabled, !backup.secureServer.isEmpty {
+            commands.append("/usr/sbin/networksetup -setsecurewebproxy \(ProcessRunner.shellQuote(service)) \(ProcessRunner.shellQuote(backup.secureServer)) \(backup.securePort)")
+        } else {
+            commands.append("/usr/sbin/networksetup -setsecurewebproxystate \(ProcessRunner.shellQuote(service)) off")
+        }
+        if backup.webEnabled, !backup.webServer.isEmpty {
+            commands.append("/usr/sbin/networksetup -setwebproxy \(ProcessRunner.shellQuote(service)) \(ProcessRunner.shellQuote(backup.webServer)) \(backup.webPort)")
+        } else {
+            commands.append("/usr/sbin/networksetup -setwebproxystate \(ProcessRunner.shellQuote(service)) off")
+        }
+        if backup.bypassDomains.isEmpty {
+            commands.append("/usr/sbin/networksetup -setproxybypassdomains \(ProcessRunner.shellQuote(service)) Empty")
+        } else {
+            let args = backup.bypassDomains.map { ProcessRunner.shellQuote($0) }.joined(separator: " ")
+            commands.append("/usr/sbin/networksetup -setproxybypassdomains \(ProcessRunner.shellQuote(service)) \(args)")
+        }
+        return commands
+    }
+
+    private func listServices() -> [String] {
+        let output = ProcessRunner.run("/usr/sbin/networksetup", arguments: ["-listallnetworkservices"]).stdout
+        return output.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("An asterisk") }
+            .map { $0.hasPrefix("*") ? String($0.dropFirst()).trimmingCharacters(in: .whitespaces) : $0 }
+    }
+
+    private static func isLocalhost(_ server: String) -> Bool {
+        let s = server.lowercased()
+        return s == "127.0.0.1" || s == "localhost" || s == "::1"
     }
 
     // MARK: - Helpers
@@ -232,7 +296,9 @@ public final class SystemProxyManager {
         for raw in output.split(separator: "\n") {
             let line = raw.trimmingCharacters(in: .whitespaces)
             if line.hasPrefix("Enabled:") {
-                enabled = line.contains("1")
+                // 不同 macOS 版本输出可能是 "Enabled: Yes" 或 "Enabled: 1"
+                let value = line.replacingOccurrences(of: "Enabled:", with: "").trimmingCharacters(in: .whitespaces).lowercased()
+                enabled = value == "yes" || value == "1" || value == "true"
             } else if line.hasPrefix("Server:") {
                 server = line.replacingOccurrences(of: "Server:", with: "").trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("Port:") {

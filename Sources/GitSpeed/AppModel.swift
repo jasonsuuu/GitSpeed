@@ -212,6 +212,10 @@ final class AppModel: ObservableObject {
                 }
             } else if let err = result.0 {
                 showAlert("代理服务启动失败", err)
+                // 代理启动失败时不能让系统代理继续指向失效端口，否则整机网络会中断
+                if systemProxyStatus?.enabledByUs == true {
+                    setSystemProxy(false)
+                }
             }
             refreshStatuses()
         }
@@ -317,8 +321,6 @@ final class AppModel: ObservableObject {
                 if !error.localizedDescription.contains("取消") {
                     showAlert("还原根证书失败", error.localizedDescription)
                 }
-            } else {
-                AppLog.shared.info("cert", "根证书已还原")
             }
             refreshStatuses()
         }
@@ -412,7 +414,12 @@ final class AppModel: ObservableObject {
     func shutdownSync() {
         let needsProxyRestore = (systemProxyStatus?.enabledByUs ?? false) || StateStore.load().systemProxyEnabledByUs
         if needsProxyRestore {
-            try? SystemProxyManager.shared.restore()
+            do {
+                try SystemProxyManager.shared.restore()
+            } catch {
+                AppLog.shared.warn("system-proxy", "退出时还原系统代理失败：\(error.localizedDescription)")
+                SystemProxyManager.shared.emergencyDisableLocalProxies(ports: [config.httpsPort, config.httpPort])
+            }
         }
         if config.autoRestoreCertOnQuit, CertificateManager.shared.caInfo().trusted {
             try? CertificateManager.shared.restoreTrust()

@@ -31,6 +31,19 @@ final class MITMHandler: ChannelInboundHandler {
     private var upstreamChannel: Channel?
     private var upstreamKey: String = ""
 
+    private struct UpstreamAttempt {
+        var host: String
+        var port: Int
+        var scheme: String
+        var sni: String?
+        var verifyHost: String
+        var unVerifySsl: Bool
+        var key: String
+        var candidates: [String]
+        var index: Int
+    }
+    private var pendingUpstream: UpstreamAttempt?
+
     init(engine: ProxyEngine, targetHost: String, targetPort: Int) {
         self.engine = engine
         self.targetHost = targetHost
@@ -180,40 +193,47 @@ final class MITMHandler: ChannelInboundHandler {
 
         closeUpstream()
 
-        engine.resolveTarget(host: upstreamHost, port: upstreamPort, on: context.eventLoop).whenComplete { [weak self] result in
+        engine.candidateIPs(for: upstreamHost, port: upstreamPort, on: context.eventLoop).whenComplete { [weak self] result in
             guard let self else { return }
             guard self.state == .preparing else { return }
             switch result {
             case .failure(let error):
-                self.failClient(context: context, status: 502, message: "DNS 解析失败：\(error.localizedDescription)")
-            case .success(let ip):
-                self.currentInfo?.upstreamIP = ip
-                self.connectUpstream(
-                    context: context,
-                    ip: ip,
+                self.failClient(context: context, status: 502, message: "DNS 解析失败：\(errorDetail(error))")
+            case .success(let ips):
+                guard let firstIP = ips.first else {
+                    self.failClient(context: context, status: 502, message: "DNS 解析失败：\(upstreamHost)")
+                    return
+                }
+                self.currentInfo?.upstreamIP = firstIP
+                self.pendingUpstream = UpstreamAttempt(
                     host: upstreamHost,
                     port: upstreamPort,
                     scheme: upstreamScheme,
                     sni: sni,
                     verifyHost: verifyHost,
                     unVerifySsl: unVerifySsl,
-                    key: key
+                    key: key,
+                    candidates: ips,
+                    index: 0
                 )
+                self.connectUpstream(context: context, ip: firstIP)
             }
         }
     }
 
-    private func connectUpstream(
-        context: ChannelHandlerContext,
-        ip: String,
-        host: String,
-        port: Int,
-        scheme: String,
-        sni: String?,
-        verifyHost: String,
-        unVerifySsl: Bool,
-        key: String
-    ) {
+    private func connectUpstream(context: ChannelHandlerContext, ip: String) {
+        guard let attempt = pendingUpstream else {
+            failClient(context: context, status: 502, message: "上游连接状态异常")
+            return
+        }
+        let host = attempt.host
+        let port = attempt.port
+        let scheme = attempt.scheme
+        let sni = attempt.sni
+        let verifyHost = attempt.verifyHost
+        let unVerifySsl = attempt.unVerifySsl
+        let key = attempt.key
+
         let bootstrap = ClientBootstrap(group: context.eventLoop)
             .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .channelInitializer { [weak self] channel in
@@ -247,11 +267,24 @@ final class MITMHandler: ChannelInboundHandler {
             }
             switch result {
             case .failure(let error):
-                AppLog.shared.warn("proxy", "连接上游失败 \(host)(\(ip)):\(port) - \(error.localizedDescription)")
-                self.failClient(context: context, status: 502, message: "连接上游失败：\(host):\(port)")
+                AppLog.shared.warn("proxy", "连接上游失败 \(host)(\(ip)):\(port) - \(errorDetail(error))")
+                DNSOptimizer.shared.invalidate(host: host)
+                if var current = self.pendingUpstream, current.index + 1 < current.candidates.count {
+                    current.index += 1
+                    self.pendingUpstream = current
+                    let nextIP = current.candidates[current.index]
+                    AppLog.shared.info("proxy", "切换候选 IP 重试 \(host): \(nextIP)")
+                    self.currentInfo?.upstreamIP = nextIP
+                    self.connectUpstream(context: context, ip: nextIP)
+                } else {
+                    self.pendingUpstream = nil
+                    self.failClient(context: context, status: 502, message: "连接上游失败：\(host):\(port)")
+                }
             case .success(let channel):
                 self.upstreamChannel = channel
                 self.upstreamKey = key
+                self.pendingUpstream = nil
+                DNSOptimizer.shared.promote(host: host, ip: ip)
                 self.sendPendingToUpstream()
                 self.state = .forwarding
                 context.channel.setOption(ChannelOptions.autoRead, value: true).whenFailure { _ in }
@@ -454,10 +487,15 @@ final class MITMHandler: ChannelInboundHandler {
         upstreamChannel = nil
         upstreamKey = ""
         guard state == .forwarding else { return }
-        AppLog.shared.warn("proxy", "上游连接错误：\(error.localizedDescription)")
+        let detail = errorDetail(error)
+        if isBenignDisconnect(error) {
+            AppLog.shared.debug("proxy", "上游连接已断开：\(detail)")
+        } else {
+            AppLog.shared.warn("proxy", "上游连接错误：\(detail)")
+        }
         if currentInfo?.status == nil {
             if let clientContext {
-                failClient(context: clientContext, status: 502, message: "上游连接失败：\(error.localizedDescription)")
+                failClient(context: clientContext, status: 502, message: "上游连接失败：\(detail)")
             }
         } else if let clientContext {
             if let info = currentInfo {
@@ -473,6 +511,7 @@ final class MITMHandler: ChannelInboundHandler {
         let channel = upstreamChannel
         upstreamChannel = nil
         upstreamKey = ""
+        pendingUpstream = nil
         channel?.close(promise: nil)
     }
 
@@ -486,7 +525,10 @@ final class MITMHandler: ChannelInboundHandler {
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        AppLog.shared.debug("proxy", "MITM 连接错误：\(error.localizedDescription)")
+        // 已经主动关闭连接（如返回 502/拦截响应后）产生的 TLS/IO 错误无需记录
+        if state != .closing, !isBenignDisconnect(error) {
+            AppLog.shared.debug("proxy", "MITM 连接错误：\(errorDetail(error))")
+        }
         closeUpstream()
         context.close(promise: nil)
     }
